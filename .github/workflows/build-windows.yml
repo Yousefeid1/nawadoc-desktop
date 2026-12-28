@@ -18,19 +18,26 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Normalise bundled asset names
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path web -Recurse -File | ForEach-Object {
+            $clean = $_.Name -replace ' \(\d+\)(?=\.[^.]+$)', ''
+            if ($clean -ne $_.Name) { Copy-Item $_.FullName (Join-Path $_.DirectoryName $clean) -Force }
+          }
+          Get-ChildItem -Path web -Recurse -File | ForEach-Object { Write-Host $_.FullName }
+
       - name: Install deps
+        shell: pwsh
         run: |
           python -m pip install --upgrade pip
           pip install -r desktop/requirements.txt
 
       - name: Build exe (PyInstaller)
+        shell: pwsh
         run: |
-          pyinstaller --noconfirm --clean --onefile --windowed --name NawaDoc ^
-            --add-data "web;web" ^
-            --collect-all webview --collect-all pythonnet --collect-all clr_loader ^
-            --hidden-import webview.platforms.winforms ^
-            --hidden-import webview.platforms.edgechromium ^
-            desktop/nawadoc_app.py
+          pyinstaller --noconfirm --clean --onefile --windowed --name NawaDoc --add-data "web;web" --collect-all webview --collect-all pythonnet --collect-all clr_loader --hidden-import webview.platforms.winforms --hidden-import webview.platforms.edgechromium desktop/nawadoc_app.py
+          if ($LASTEXITCODE -ne 0) { throw "pyinstaller failed with exit code $LASTEXITCODE" }
 
       - name: Rename and check the binary
         shell: pwsh
@@ -54,11 +61,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view v1.0.0 2>$null
+          gh release view v1.0.0 --repo "$env:GITHUB_REPOSITORY" 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create v1.0.0 "out/NawaDoc-Windows-x64.exe" `
-              --title "NawaDoc for Windows v1.0.0" `
-              --notes "Single-file Windows app. Bundles the NawaDoc review UI and opens it in a desktop window (Edge WebView2). No install needed."
+            gh release create v1.0.0 "out/NawaDoc-Windows-x64.exe" --repo "$env:GITHUB_REPOSITORY" --title "NawaDoc for Windows v1.0.0" --notes "Single-file Windows app. Bundles the NawaDoc review UI and opens it in a desktop window (Edge WebView2). Nothing to install."
           } else {
-            gh release upload v1.0.0 "out/NawaDoc-Windows-x64.exe" --clobber
+            gh release upload v1.0.0 "out/NawaDoc-Windows-x64.exe" --repo "$env:GITHUB_REPOSITORY" --clobber
           }
