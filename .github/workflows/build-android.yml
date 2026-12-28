@@ -1,0 +1,84 @@
+name: Build Android apk
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "android/**"
+      - ".github/workflows/build-android.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Bundle the built UI as the offline fallback
+        run: |
+          set -euo pipefail
+          BASE=https://raw.githubusercontent.com/Yousefeid1/nawadoc-desktop/main/web
+          DEST=android/app/src/main/assets/web
+          mkdir -p "$DEST/assets" "$DEST/docs"
+          curl -fsSL "$BASE/index.html" -o "$DEST/index.html"
+          curl -fsSL "$BASE/assets/nawadoc.bundle.js" -o "$DEST/assets/nawadoc.bundle.js"
+          curl -fsSL "$BASE/assets/nawadoc.bundle.css" -o "$DEST/assets/nawadoc.bundle.css"
+          for n in 004309 004311 004312; do
+            curl -fsSL "$BASE/docs/doc-$n.png" -o "$DEST/docs/doc-$n.png"
+          done
+          curl -fsSL "$BASE/docs/receipt-310.jpg" -o /tmp/receipt-310.jpg
+          python3 -m pip install --quiet pillow
+          python3 -c "from PIL import Image; Image.open('/tmp/receipt-310.jpg').convert('RGB').save('$DEST/docs/doc-004310.png','PNG')"
+          ls -lR "$DEST"
+
+      - name: Generate signing keystore
+        run: |
+          set -euo pipefail
+          keytool -genkeypair -v -keystore android/app/release.keystore -storepass nawadoc-release \
+            -keypass nawadoc-release -alias nawadoc -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=NawaDoc, OU=NawaDoc, O=NawaDoc, L=Cairo, C=EG"
+          keytool -list -v -keystore android/app/release.keystore -storepass nawadoc-release | grep -E "Alias|Signature algorithm|Subject"
+
+      - name: Build release apk
+        working-directory: android
+        env:
+          KEYSTORE_PATH: release.keystore
+          KEYSTORE_PASSWORD: nawadoc-release
+          KEY_ALIAS: nawadoc
+          KEY_PASSWORD: nawadoc-release
+        run: |
+          set -euo pipefail
+          gradle --no-daemon assembleRelease
+          ls -l app/build/outputs/apk/release/
+
+      - name: Verify the apk (manifest, minSdk, signature)
+        run: |
+          set -euo pipefail
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          echo "build-tools: $BT"
+          "$BT/aapt2" dump badging "$APK" | grep -E "package:|sdkVersion|targetSdkVersion|application-label"
+          "$BT/apksigner" verify --verbose --print-certs "$APK"
+          unzip -l "$APK" | grep -E "classes.dex|assets/web/index.html|AndroidManifest" | head
+
+      - name: Publish release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cp android/app/build/outputs/apk/release/app-release.apk NawaDoc-Android.apk
+          gh release view v1.0.0 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create v1.0.0 --repo "$GITHUB_REPOSITORY" --title "NawaDoc apps" --notes "Windows and Android builds of the NawaDoc review UI."
+          gh release upload v1.0.0 NawaDoc-Android.apk --repo "$GITHUB_REPOSITORY" --clobber
