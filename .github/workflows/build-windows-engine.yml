@@ -1,0 +1,144 @@
+name: Build Windows engine app
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-windows-engine.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  windows-engine:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch the frozen pipeline bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          $b = Get-ChildItem vendor/engine-v*.zip | Sort-Object Name | Select-Object -Last 1
+          Write-Host ("bundle: " + $b.Name + " " + $b.Length)
+          Expand-Archive $b.FullName -DestinationPath build -Force
+          Get-ChildItem build | Select-Object Name
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build the review UI against the local server
+        working-directory: build/ui
+        shell: pwsh
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+          New-Item -ItemType Directory -Force -Path ..\web | Out-Null
+          Copy-Item -Recurse -Force dist\* ..\web\
+          New-Item -ItemType Directory -Force -Path ..\web\docs | Out-Null
+          Copy-Item -Recurse -Force ..\..\web\docs\* ..\web\docs\
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install engine deps
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          # torch from the CPU index (no CUDA payload), then the rest
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          @"
+          pydantic==2.14.4
+          numpy
+          pillow
+          pymupdf
+          transformers>=5.0
+          accelerate
+          huggingface_hub
+          safetensors
+          "@ | Set-Content build/nawadoc/requirements-engine.txt -Encoding utf8
+          pip install -r build/nawadoc/requirements-engine.txt
+          pip install pyinstaller==6.11.1
+          python -c "import torch, transformers, torchvision; print('torch', torch.__version__, 'transformers', transformers.__version__, 'tv', torchvision.__version__)"
+
+      - name: Package with PyInstaller
+        working-directory: build
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --onedir --windowed --name NawaDoc `
+            --add-data "web;web" `
+            --add-data "nawadoc/local_server.py;." `
+            --paths nawadoc `
+            --hidden-import local_server `
+            --hidden-import review.pipeline `
+            --hidden-import review.build_payload `
+            --collect-submodules review --collect-submodules ocr --collect-submodules extract `
+            --collect-submodules schema --collect-submodules validation `
+            --collect-submodules confidence --collect-submodules ingest --collect-submodules models `
+            --collect-all transformers --collect-all tokenizers --collect-all safetensors `
+            nawadoc/nawadoc_app.py
+          if ($LASTEXITCODE -ne 0) { throw "pyinstaller failed" }
+          Get-ChildItem dist\NawaDoc | Select-Object Name
+
+      - name: Smoke test the packaged engine
+        shell: pwsh
+        env:
+          NAWADOC_ENGINE: stub
+        run: |
+          $exe = "build\dist\NawaDoc\NawaDoc.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList "--server-mode","--port","8899" -PassThru -WindowStyle Hidden
+          $ok = $false
+          foreach ($i in 1..90) {
+            Start-Sleep -Seconds 2
+            try {
+              $h = Invoke-RestMethod -Uri "http://127.0.0.1:8899/health" -TimeoutSec 3
+              Write-Host ("health: " + ($h | ConvertTo-Json -Compress))
+              $ok = $true
+              break
+            } catch { }
+          }
+          if (-not $ok) { Write-Host ("exe exit code: " + $p.HasExited + " " + $p.ExitCode); Stop-Process -Id $p.Id -Force; throw "packaged server did not answer /health" }
+          $app = Invoke-WebRequest -Uri "http://127.0.0.1:8899/app/" -TimeoutSec 5
+          Write-Host ("ui status: " + $app.StatusCode + " bytes: " + $app.Content.Length)
+          if ($app.StatusCode -ne 200) { throw "UI not served" }
+          $payload = Invoke-RestMethod -Uri "http://127.0.0.1:8899/api/payload" -TimeoutSec 5
+          Write-Host ("payload docs: " + $payload.stats.docs)
+          Stop-Process -Id $p.Id -Force
+
+      - name: Dump engine logs
+        if: always()
+        shell: pwsh
+        run: |
+          Get-ChildItem "$env:LOCALAPPDATA\NawaDoc" -Recurse -Include *.log -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Host ("== " + $_.FullName)
+            Get-Content $_.FullName -Tail 60
+          }
+
+      - name: Zip and measure
+        shell: pwsh
+        run: |
+          Compress-Archive -Path build\dist\NawaDoc\* -DestinationPath NawaDoc-Windows-Engine.zip -Force
+          $z = Get-Item NawaDoc-Windows-Engine.zip
+          $d = (Get-ChildItem -Recurse build\dist\NawaDoc | Measure-Object -Property Length -Sum).Sum
+          Write-Host ("zip_bytes=" + $z.Length)
+          Write-Host ("unpacked_bytes=" + $d)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nawadoc-windows-engine
+          path: NawaDoc-Windows-Engine.zip
+
+      - name: Publish release asset
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view v1.1.0 --repo "$env:GITHUB_REPOSITORY" > $null 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            gh release create v1.1.0 --repo "$env:GITHUB_REPOSITORY" --title "NawaDoc engine for Windows" --notes "Desktop build that runs the frozen extraction pipeline locally. Weights download on first run."
+          }
+          gh release upload v1.1.0 NawaDoc-Windows-Engine.zip --repo "$env:GITHUB_REPOSITORY" --clobber
